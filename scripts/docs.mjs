@@ -87,7 +87,12 @@ try {
   }
   const dependencyDirectory = path.resolve(doryRoot, '../..');
   await fs.access(path.join(dependencyDirectory, 'vite'));
-  await fs.symlink(dependencyDirectory, path.join(workspace, 'node_modules'), 'dir');
+  // A real directory of links, so Vite's bundled config (.vite-temp) is written
+  // in the temporary copy and never in the installed dependency directory.
+  const modules = path.join(workspace, 'node_modules');
+  await fs.mkdir(modules);
+  for (const name of await fs.readdir(dependencyDirectory))
+    await fs.symlink(path.join(dependencyDirectory, name), path.join(modules, name));
   await stageDocs();
   const template = path.join(workspace, 'index.html');
   await fs.writeFile(

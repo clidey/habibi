@@ -11,7 +11,9 @@ const mode = process.argv[2];
 const config = {
   root,
   configFile: path.join(root, mode === 'ssr' ? 'vite.config.ssr.ts' : 'vite.config.ts'),
-  configLoader: 'runner',
+  // Dory's plugins import lazily after the config is loaded, which the runner
+  // loader refuses once it has closed; the bundled config has no such limit.
+  configLoader: 'bundle',
   cacheDir: path.join(root, '.vite'),
 };
 if (mode === 'dev') {
