@@ -36,6 +36,13 @@ pub(crate) struct RecordEntry {
     trashed: bool,
 }
 
+impl Stamp {
+    /// The identity `entry` was scanned with and is verified against.
+    fn scanned(entry: &FileEntry) -> Self {
+        Stamp { size: entry.size, modified: entry.modified, inode: entry.inode, device: entry.device }
+    }
+}
+
 fn stamp(file: &Path) -> FileResult<Stamp> {
     let metadata = fs::symlink_metadata(file)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() || canonical(file)? != file {
@@ -77,7 +84,9 @@ fn copy_exclusive(from: &Path, to: &Path) -> FileResult<()> {
     Ok(())
 }
 
-fn relocate(from: &Path, to: &Path) -> FileResult<()> {
+/// Move `from` to the new name `to`. `check` runs on `to` while `from` still
+/// exists: if it fails, `to` is removed and `from` stays where it was.
+fn relocate<T>(from: &Path, to: &Path, check: impl FnOnce(&Path) -> FileResult<T>) -> FileResult<T> {
     available(to)?;
     let original = stamp(from)?;
     if let Err(error) = fs::hard_link(from, to) {
@@ -88,12 +97,15 @@ fn relocate(from: &Path, to: &Path) -> FileResult<()> {
         }
         copy_exclusive(from, to)?;
     }
-    let finished = unchanged(from, &original).and_then(|()| fs::remove_file(from).map_err(FileError::from));
-    if let Err(error) = finished {
+    let finished = check(to).and_then(|checked| {
+        unchanged(from, &original)?;
+        fs::remove_file(from)?;
+        Ok(checked)
+    });
+    if finished.is_err() {
         let _ = fs::remove_file(to);
-        return Err(error);
     }
-    Ok(())
+    finished
 }
 
 pub(crate) struct Executor {
@@ -296,7 +308,7 @@ impl Executor {
             Some(from) => from.clone(),
             None => self.artifact_root().join(format!("{}{}", uuid::Uuid::new_v4(), path_extname(&item.to))),
         };
-        relocate(&item.to, &destination)?;
+        relocate(&item.to, &destination, |_| Ok(()))?;
         if item.trashed {
             crate::native::restored_from_trash(&item.to);
         }
@@ -336,8 +348,15 @@ impl Executor {
                     let Some(path) = result.get("path").and_then(Value::as_str).map(PathBuf::from) else {
                         return fail("The file could not be moved to Trash.");
                     };
-                    let stamp = stamp(&path)?;
+                    // The file is in the Trash now, so it is recorded before
+                    // its check: a failed check then sends it through
+                    // rollback, or leaves it for Undo. If it cannot be
+                    // stamped, the record keeps the identity it was verified
+                    // with just before the move.
+                    let checked = stamp(&path);
+                    let stamp = checked.clone().unwrap_or_else(|_| Stamp::scanned(&source));
                     completed.push(RecordEntry { from: Some(source.path.clone()), to: path, stamp, trashed: true });
+                    checked?;
                 } else {
                     let to = self.target(plan, *index)?;
                     if let Some(parent) = to.parent() {
@@ -346,16 +365,22 @@ impl Executor {
                     // Recheck all parents after mkdir; never follow a substituted symlink.
                     self.target(plan, *index)?;
                     if change.kind == ChangeKind::Move {
-                        relocate(&source.path, &to)?;
-                        let stamp = stamp(&to)?;
+                        let stamp = relocate(&source.path, &to, stamp)?;
                         completed.push(RecordEntry { from: Some(source.path.clone()), to, stamp, trashed: false });
                     } else {
                         let Some(preview) = previews.iter().find(|preview| preview.index == *index) else {
                             return fail("The output preview is unavailable.");
                         };
                         copy_exclusive(&preview.path, &to)?;
-                        util::set_mode(&to, 0o600)?;
-                        let stamp = stamp(&to)?;
+                        let checked = util::set_mode(&to, 0o600).map_err(FileError::from).and_then(|()| stamp(&to));
+                        let stamp = match checked {
+                            Ok(stamp) => stamp,
+                            Err(error) => {
+                                // The new output is not recorded yet: take it away again.
+                                let _ = fs::remove_file(&to);
+                                return Err(error);
+                            }
+                        };
                         completed.push(RecordEntry { from: None, to, stamp, trashed: false });
                     }
                 }
@@ -433,5 +458,20 @@ mod tests {
         assert!(preview_name("0f8fad5b-d9cb-469f-a165-70867728950e-0.pdf"));
         assert!(!preview_name("journal.json"));
         assert!(!preview_name("0f8fad5b-d9cb-469f-a165-70867728950e-x.pdf"));
+    }
+
+    #[test]
+    fn a_move_whose_new_name_fails_its_check_leaves_the_file_where_it_was() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = canonical(temp.path()).unwrap();
+        let (from, to) = (root.join("a.txt"), root.join("b.txt"));
+        fs::write(&from, "kept").unwrap();
+        assert!(relocate(&from, &to, |_| fail::<()>("refused")).is_err());
+        assert_eq!(fs::read_to_string(&from).unwrap(), "kept");
+        assert!(!util::exists_no_follow(&to));
+        // The stamp taken before the old name was removed still describes the moved file.
+        let moved = relocate(&from, &to, stamp).unwrap();
+        assert!(!util::exists_no_follow(&from));
+        assert_eq!(stamp(&to).unwrap(), moved);
     }
 }

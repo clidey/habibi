@@ -33,6 +33,9 @@ impl Llm for FakeLlm {
 struct FakeNative {
     root: PathBuf,
     calls: Mutex<Vec<String>>,
+    /// When set, trashed items are reported under this name in `root`
+    /// instead of at their resolved location.
+    trash_alias: Mutex<Option<&'static str>>,
 }
 
 impl NativeFileTools for FakeNative {
@@ -44,6 +47,9 @@ impl NativeFileTools for FakeNative {
             let target = self.root.join("Trash").join(from.file_name().unwrap());
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             std::fs::rename(&from, &target).unwrap();
+            if let Some(alias) = *self.trash_alias.lock().unwrap() {
+                return Ok(json!({ "ok": true, "path": self.root.join(alias).join(from.file_name().unwrap()) }));
+            }
             let target = util::canonical(&target).unwrap();
             return Ok(json!({ "ok": true, "path": target }));
         }
@@ -71,7 +77,8 @@ impl Fixture {
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("scan.txt"), "Vendor: Demo Cafe\nDate: 2026-11-06\nTotal: GBP 12.50").unwrap();
         let llm = Arc::new(FakeLlm { answer: Box::new(answer), calls: Mutex::new(Vec::new()) });
-        let native = Arc::new(FakeNative { root: root.clone(), calls: Mutex::new(Vec::new()) });
+        let native =
+            Arc::new(FakeNative { root: root.clone(), calls: Mutex::new(Vec::new()), trash_alias: Mutex::new(None) });
         let approvals = Arc::new(ApprovalService::default());
         let tools = FileTools::with_native(
             Paths::new(&root, &root, &root),
@@ -335,6 +342,38 @@ async fn cleanup_moves_one_copy_to_trash_only_with_acknowledgement_and_undo_rest
     assert!(exists(&f.root.join("Trash/copy.txt")));
     assert_eq!(f.undo(&plan).await["ok"], true);
     assert!(exists(&f.folder.join("copy.txt")));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_trashed_file_that_fails_its_check_after_the_move_is_still_recorded_for_undo() {
+    let f = Fixture::new(|evidence| {
+        json!({
+            "summary": "Remove the copy",
+            "changes": [{ "kind": "trash", "sources": [evidence["files"][0]["id"]], "reason": "duplicate" }],
+            "findings": [],
+        })
+    })
+    .await;
+    std::fs::copy(f.folder.join("scan.txt"), f.folder.join("copy.txt")).unwrap();
+    let plan = f
+        .prepare(json!({ "task": "duplicates", "request": "Remove duplicates", "allowModel": true, "allowCleanup": true }))
+        .await;
+    assert_eq!(plan["ok"], true, "{plan}");
+    // The Trash is reported through a symbolic link, so the file is moved and then fails its check.
+    std::fs::create_dir(f.root.join("Trash")).unwrap();
+    std::os::unix::fs::symlink(f.root.join("Trash"), f.root.join("Bin")).unwrap();
+    *f.native.trash_alias.lock().unwrap() = Some("Bin");
+    let message = error(&f.apply(&plan, json!([0]), true).await);
+    assert!(message.contains("could not be rolled back"), "{message}");
+    assert!(exists(&f.root.join("Trash/copy.txt")));
+    // Once that path is an ordinary folder, Undo restores the file from the record.
+    std::fs::remove_file(f.root.join("Bin")).unwrap();
+    std::fs::rename(f.root.join("Trash"), f.root.join("Bin")).unwrap();
+    let undone = f.undo(&plan).await;
+    assert_eq!(undone["ok"], true, "{undone}");
+    assert!(exists(&f.folder.join("copy.txt")));
+    assert!(!exists(&f.root.join("Bin/copy.txt")));
 }
 
 #[tokio::test]
