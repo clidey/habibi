@@ -270,7 +270,10 @@ impl Executor {
         Ok(())
     }
 
-    fn set_record(&self, id: &str, items: Option<Vec<RecordEntry>>) -> FileResult<()> {
+    /// Set or drop a plan's undo record, then rewrite the journal file. Undo
+    /// works from the in-memory records and nothing reads the journal back,
+    /// so a journal that cannot be written does not fail the operation.
+    fn set_record(&self, id: &str, items: Option<Vec<RecordEntry>>) {
         let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
         match (records.iter().position(|(existing, _)| existing == id), items) {
             (Some(at), Some(items)) => records[at].1 = items,
@@ -280,7 +283,7 @@ impl Executor {
             }
             (None, None) => {}
         }
-        self.journal(&mut records)
+        let _ = self.journal(&mut records);
     }
 
     fn record(&self, id: &str) -> Option<Vec<RecordEntry>> {
@@ -362,7 +365,7 @@ impl Executor {
         match outcome {
             Ok(()) => {
                 let outputs: Vec<PathBuf> = completed.iter().map(|item| item.to.clone()).collect();
-                self.set_record(&plan.id, Some(completed))?;
+                self.set_record(&plan.id, Some(completed));
                 plan.status = PlanStatus::Applied;
                 plan.outputs = Some(outputs.clone());
                 Ok(outputs)
@@ -377,7 +380,7 @@ impl Executor {
                 }
                 if !failed.is_empty() {
                     failed.reverse();
-                    self.set_record(&plan.id, Some(failed))?;
+                    self.set_record(&plan.id, Some(failed));
                     plan.status = PlanStatus::Applied;
                     return fail(
                         "The operation stopped. Some changes could not be rolled back; use Undo after checking the files.",
@@ -413,9 +416,9 @@ impl Executor {
             }
             self.put_back(item)?;
             remaining.pop();
-            self.set_record(&plan.id, Some(remaining.clone()))?;
+            self.set_record(&plan.id, Some(remaining.clone()));
         }
-        self.set_record(&plan.id, None)?;
+        self.set_record(&plan.id, None);
         plan.status = PlanStatus::Undone;
         Ok(())
     }

@@ -181,6 +181,37 @@ async fn ai_file_plans_are_previews_until_applied_share_contents_only_explicitly
 }
 
 #[tokio::test]
+async fn an_applied_plan_can_be_undone_when_the_journal_cannot_be_written() {
+    let f = Fixture::new(rename).await;
+    let result = f.prepare(json!({ "task": "rename", "request": "Rename this receipt", "allowModel": true })).await;
+    // A directory where the journal file belongs makes every journal write fail.
+    std::fs::create_dir_all(f.root.join(".habibi/file-tools/journal.json")).unwrap();
+    let output = f.apply(&result, json!([0]), false).await;
+    assert_eq!(output["ok"], true, "{output}");
+    assert!(exists(&f.folder.join("2026-11-06-demo-cafe.txt")));
+    assert!(!exists(&f.folder.join("scan.txt")));
+    let undone = f.undo(&result).await;
+    assert_eq!(undone["ok"], true, "{undone}");
+    assert!(exists(&f.folder.join("scan.txt")));
+    assert!(!exists(&f.folder.join("2026-11-06-demo-cafe.txt")));
+}
+
+#[tokio::test]
+async fn undo_finishes_when_the_journal_cannot_be_written() {
+    let f = Fixture::new(rename).await;
+    let result = f.prepare(json!({ "task": "rename", "request": "Rename this receipt", "allowModel": true })).await;
+    assert_eq!(f.apply(&result, json!([0]), false).await["ok"], true);
+    let journal = f.root.join(".habibi/file-tools/journal.json");
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    let undone = f.undo(&result).await;
+    assert_eq!(undone["ok"], true, "{undone}");
+    assert!(exists(&f.folder.join("scan.txt")));
+    // The plan is undone, so it cannot be undone twice.
+    assert!(error(&f.undo(&result).await).contains("no applied operation"));
+}
+
+#[tokio::test]
 async fn file_tools_reject_private_paths_symlinks_fabricated_ids_traversal_overwrites_and_cleanup_without_opt_in() {
     let f = Fixture::new(|evidence| {
         json!({
