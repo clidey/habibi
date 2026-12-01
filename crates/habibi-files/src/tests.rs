@@ -416,6 +416,52 @@ async fn bounded_conversions_create_new_outputs_preserve_originals_and_undo_reta
 }
 
 #[tokio::test]
+async fn rollback_without_an_undo_folder_restores_moved_files_and_keeps_new_outputs_for_undo() {
+    let f = Fixture::new(|evidence| {
+        let files = evidence["files"].as_array().unwrap();
+        let csv = |destination: &str| {
+            json!({
+                "kind": "csv",
+                "sources": [files[1]["id"]],
+                "destination": destination,
+                "csv": "Vendor,Total\nDemo Cafe,12.50",
+                "reason": "Receipt values",
+            })
+        };
+        json!({
+            "summary": "Extract the receipt and remove its copy",
+            "changes": [
+                { "kind": "trash", "sources": [files[0]["id"]], "reason": "duplicate" },
+                csv("expenses.csv"),
+                // Its folder is the output above, so this step fails once that output exists.
+                csv("expenses.csv/more.csv"),
+            ],
+            "findings": [],
+        })
+    })
+    .await;
+    // Files are scanned in name order: copy.txt is trashed, scan.txt is the CSV source.
+    std::fs::copy(f.folder.join("scan.txt"), f.folder.join("copy.txt")).unwrap();
+    let plan = f
+        .prepare(json!({ "task": "extract", "request": "Extract expenses", "allowModel": true, "allowCleanup": true }))
+        .await;
+    assert_eq!(plan["ok"], true, "{plan}");
+    // A file where the undo folder belongs: the folder cannot be created.
+    let undo = f.root.join(".habibi/file-tools/undo");
+    std::fs::create_dir_all(undo.parent().unwrap()).unwrap();
+    std::fs::write(&undo, "").unwrap();
+    let message = error(&f.apply(&plan, json!([0, 1, 2]), true).await);
+    assert!(message.contains("could not be rolled back"), "{message}");
+    // The trashed file needs no undo folder and is back; the new output stays, recorded for Undo.
+    assert!(exists(&f.folder.join("copy.txt")));
+    assert!(exists(&f.folder.join("expenses.csv")));
+    std::fs::remove_file(&undo).unwrap();
+    let undone = f.undo(&plan).await;
+    assert_eq!(undone["ok"], true, "{undone}");
+    assert!(!exists(&f.folder.join("expenses.csv")));
+}
+
+#[tokio::test]
 async fn a_failed_preview_removes_the_outputs_it_wrote_so_the_plan_can_be_previewed_again() {
     let f = Fixture::new(|evidence| {
         let changes: Vec<Value> = evidence["files"]

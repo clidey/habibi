@@ -397,9 +397,13 @@ impl Executor {
             }
             Err(error) => {
                 let mut failed = Vec::new();
-                private_directory(&self.artifact_root())?;
+                // Without the artifact folder, files still go back to where
+                // they came from; new outputs have nowhere to go and stay
+                // recorded for Undo.
+                let artifacts = private_directory(&self.artifact_root()).is_ok();
                 for item in completed.iter().rev() {
-                    if unchanged(&item.to, &item.stamp).and_then(|()| self.put_back(item)).is_err() {
+                    let restorable = artifacts || item.from.is_some();
+                    if !restorable || unchanged(&item.to, &item.stamp).and_then(|()| self.put_back(item)).is_err() {
                         failed.push(item.clone());
                     }
                 }
