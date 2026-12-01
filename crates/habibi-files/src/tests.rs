@@ -346,6 +346,44 @@ async fn bounded_conversions_create_new_outputs_preserve_originals_and_undo_reta
 }
 
 #[tokio::test]
+async fn a_failed_preview_removes_the_outputs_it_wrote_so_the_plan_can_be_previewed_again() {
+    let f = Fixture::new(|evidence| {
+        let changes: Vec<Value> = evidence["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(index, file)| {
+                json!({
+                    "kind": "csv",
+                    "sources": [file["id"]],
+                    "destination": format!("expenses-{index}.csv"),
+                    "csv": "Vendor,Total\nDemo Cafe,12.50",
+                    "reason": "Receipt values",
+                })
+            })
+            .collect();
+        json!({ "summary": "Extract receipts", "changes": changes, "findings": [] })
+    })
+    .await;
+    // Files are scanned in name order: change 0 reads scan.txt, change 1 reads second.txt.
+    std::fs::write(f.folder.join("second.txt"), "Vendor: Demo Bakery\nTotal: GBP 4.00").unwrap();
+    let result = f.prepare(json!({ "task": "extract", "request": "Extract expenses", "allowModel": true })).await;
+    assert_eq!(result["plan"]["changes"].as_array().unwrap().len(), 2, "{result}");
+    let plan_id = result["plan"]["id"].clone();
+    // The second source changes after planning, so the batch stops after the first output was written.
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().append(true).open(f.folder.join("second.txt")).unwrap();
+    file.write_all(b"An edit").unwrap();
+    drop(file);
+    assert!(error(&f.approved("preview", json!({ "planId": plan_id, "selected": [0, 1] })).await).contains("changed"));
+    let retried = f.approved("preview", json!({ "planId": plan_id, "selected": [0] })).await;
+    assert_eq!(retried["ok"], true, "{retried}");
+    assert_eq!(retried["previews"].as_array().unwrap().len(), 1);
+    assert_eq!(std::fs::read_dir(f.root.join(".habibi/file-tools/previews")).unwrap().count(), 1);
+}
+
+#[tokio::test]
 async fn file_tool_http_writes_consume_approvals_bound_to_the_exact_selection_and_cleanup_flag() {
     let f = Fixture::new(rename).await;
     let prepared = f.prepare(json!({ "task": "rename", "request": "Rename", "allowModel": true })).await;

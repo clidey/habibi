@@ -140,7 +140,9 @@ impl Executor {
     }
 
     /// Generate the selected conversion outputs into the private preview
-    /// folder, after sweeping previews older than 25 minutes.
+    /// folder, after sweeping previews older than 25 minutes. On failure the
+    /// outputs written by this call are removed, so the same selection can
+    /// be prepared again.
     pub fn prepare(&self, plan: &FilePlan, selected: &[usize]) -> FileResult<Vec<Preview>> {
         let root = self.preview_root();
         private_directory(&root)?;
@@ -163,6 +165,26 @@ impl Executor {
                 cached += info.len();
             }
         }
+        let mut written = Vec::new();
+        let generated = self.generate(plan, selected, &root, cached, &mut written);
+        if generated.is_err() {
+            for file in &written {
+                let _ = fs::remove_file(file);
+            }
+        }
+        generated
+    }
+
+    /// The conversions of `prepare`. Each output is listed in `written` as
+    /// soon as it exists.
+    fn generate(
+        &self,
+        plan: &FilePlan,
+        selected: &[usize],
+        root: &Path,
+        mut cached: u64,
+        written: &mut Vec<PathBuf>,
+    ) -> FileResult<Vec<Preview>> {
         let mut plan_bytes = 0u64;
         let mut previews: Vec<Preview> = Vec::new();
         for (index, change) in plan.changes.iter().enumerate() {
@@ -198,6 +220,7 @@ impl Executor {
                 }
                 self.native.run(&request)?;
             }
+            written.push(destination.clone());
             for input in &inputs {
                 self.access.verify(input)?;
             }
@@ -206,10 +229,6 @@ impl Executor {
             plan_bytes += after;
             cached += after;
             if plan_bytes > PLAN_PREVIEW_BYTES || cached > CACHED_PREVIEW_BYTES {
-                fs::remove_file(&destination)?;
-                for preview in &previews {
-                    let _ = fs::remove_file(&preview.path);
-                }
                 return fail("Preview storage is full. Prepare a smaller batch or wait for older previews to expire.");
             }
             previews.push(Preview {
