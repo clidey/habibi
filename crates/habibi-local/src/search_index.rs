@@ -111,6 +111,10 @@ struct State {
 struct Pending {
     directories: Vec<PathBuf>,
     reconcile: HashSet<PathBuf>,
+    /// The notified children of each pending directory. A child that is a
+    /// directory after the relist may have been swapped by a rename, which
+    /// reports only its own path, so it is rescanned in depth.
+    named: HashMap<PathBuf, HashSet<PathBuf>>,
     generation: u64,
 }
 
@@ -121,7 +125,8 @@ struct Inner {
     pending: Mutex<Pending>,
     initialized: tokio::sync::OnceCell<()>,
     work: tokio::sync::Mutex<()>,
-    watchers: Mutex<Vec<notify::RecommendedWatcher>>,
+    /// One watcher per root, keyed by the configured root path.
+    watchers: Mutex<Vec<(PathBuf, notify::RecommendedWatcher)>>,
     runtime: Mutex<Option<tokio::runtime::Handle>>,
 }
 
@@ -256,11 +261,12 @@ impl Inner {
     }
 
     fn update(&self) {
-        let (changed, reconcile) = {
+        let (changed, reconcile, mut named) = {
             let mut pending = lock(&self.pending);
             (
                 std::mem::take(&mut pending.directories),
                 std::mem::take(&mut pending.reconcile),
+                std::mem::take(&mut pending.named),
             )
         };
         for directory in changed {
@@ -290,12 +296,38 @@ impl Inner {
             {
                 let mut state = lock(&self.state);
                 for removed in &previous {
-                    if !state.entries.contains_key(removed) {
+                    // Gone, or replaced by a file: nothing below it remains.
+                    if !state
+                        .entries
+                        .get(removed)
+                        .is_some_and(|entry| entry.is_directory)
+                    {
                         state.entries.retain(|file, _| !is_inside(file, removed));
                     }
                 }
             }
-            // Existing children remain indexed. Only discover newly created directories.
+            // A notified child that is still a directory may be another
+            // directory renamed into place: drop and rewalk it in depth.
+            let mut rewalked = HashSet::new();
+            for child in named.remove(&directory).unwrap_or_default() {
+                let is_directory = {
+                    let mut state = lock(&self.state);
+                    let is_directory = child.parent() == Some(directory.as_path())
+                        && state
+                            .entries
+                            .get(&child)
+                            .is_some_and(|entry| entry.is_directory);
+                    if is_directory {
+                        state.entries.retain(|file, _| !is_inside(file, &child));
+                    }
+                    is_directory
+                };
+                if is_directory {
+                    self.walk(&child, true);
+                    rewalked.insert(child);
+                }
+            }
+            // Other existing children remain indexed. Discover newly created directories.
             let created: Vec<PathBuf> = lock(&self.state)
                 .entries
                 .iter()
@@ -303,6 +335,7 @@ impl Inner {
                     entry.is_directory
                         && file.parent() == Some(directory.as_path())
                         && !previous.contains(*file)
+                        && !rewalked.contains(*file)
                 })
                 .map(|(file, _)| file.clone())
                 .collect();
@@ -345,30 +378,38 @@ impl LocalSearchIndex {
         match file {
             None => {
                 lock(&inner.pending).reconcile.insert(root.to_path_buf());
-                self.schedule(root.to_path_buf());
+                self.schedule(root.to_path_buf(), None);
             }
             Some(file) => {
                 if inner.allowed(file) {
-                    let directory = if file == root {
-                        root.to_path_buf()
+                    let (directory, named) = if file == root {
+                        (root.to_path_buf(), None)
                     } else {
-                        file.parent()
-                            .map(Path::to_path_buf)
-                            .unwrap_or_else(|| root.to_path_buf())
+                        match file.parent() {
+                            Some(parent) => (parent.to_path_buf(), Some(file.to_path_buf())),
+                            None => (root.to_path_buf(), None),
+                        }
                     };
-                    self.schedule(directory);
+                    self.schedule(directory, named);
                 }
             }
         }
     }
 
-    fn schedule(&self, directory: PathBuf) {
+    fn schedule(&self, directory: PathBuf, named: Option<PathBuf>) {
         let inner = &self.inner;
         if lock(&inner.state).closed || !inner.allowed(&directory) {
             return;
         }
         let generation = {
             let mut pending = lock(&inner.pending);
+            if let Some(named) = named {
+                pending
+                    .named
+                    .entry(directory.clone())
+                    .or_default()
+                    .insert(named);
+            }
             // Coalesce event bursts. An ordinary update only rescans the
             // directory's own entries (and newly created subdirectories), so
             // a pending parent does not cover a child unless the parent is
@@ -388,9 +429,19 @@ impl LocalSearchIndex {
                     .retain(|child| !is_inside(child, &directory));
             }
             if pending.directories.len() >= 64 {
-                return;
+                // Too many directories to track one by one: rescan the whole
+                // root in depth instead of losing this change.
+                let Some(root) = inner.root_of(&directory).cloned() else {
+                    return;
+                };
+                pending.reconcile.insert(root.clone());
+                pending
+                    .directories
+                    .retain(|queued| !queued.starts_with(&root));
+                pending.directories.push(root);
+            } else {
+                pending.directories.push(directory);
             }
-            pending.directories.push(directory);
             pending.generation += 1;
             pending.generation
         };
@@ -409,8 +460,14 @@ impl LocalSearchIndex {
         });
     }
 
+    /// Watch `root` unless it already has a watcher.
     fn start_watcher(&self, root: &Path) {
         use notify::{RecursiveMode, Watcher};
+        // Held throughout so two callers cannot both watch the same root.
+        let mut watchers = lock(&self.inner.watchers);
+        if lock(&self.inner.state).closed || watchers.iter().any(|(watched, _)| watched == root) {
+            return;
+        }
         let index = self.clone();
         let configured = root.to_path_buf();
         let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -435,7 +492,7 @@ impl LocalSearchIndex {
         if let Ok(mut watcher) = watcher
             && watcher.watch(root, RecursiveMode::Recursive).is_ok()
         {
-            lock(&self.inner.watchers).push(watcher);
+            watchers.push((root.to_path_buf(), watcher));
         }
     }
 
@@ -536,6 +593,8 @@ impl LocalSearchIndex {
 
     /// `{ indexed, indexing, truncated, unavailableRoots, roots, watchers }`.
     pub fn status(&self) -> Value {
+        // Watchers before state: `start_watcher` takes them in that order.
+        let watchers = lock(&self.inner.watchers).len();
         let state = lock(&self.inner.state);
         json!({
             "indexed": state.entries.len(),
@@ -543,7 +602,7 @@ impl LocalSearchIndex {
             "truncated": state.truncated,
             "unavailableRoots": state.unavailable_roots,
             "roots": self.inner.options.roots.iter().map(|root| crate::util::base_name(root)).collect::<Vec<_>>(),
-            "watchers": lock(&self.inner.watchers).len(),
+            "watchers": watchers,
         })
     }
 
@@ -554,6 +613,14 @@ impl LocalSearchIndex {
         }
         self.ready().await;
         let _work = self.inner.work.lock().await;
+        // A root missing at the first search has no watcher yet.
+        if self.inner.options.watch {
+            for root in &self.inner.options.roots {
+                if std::fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
+                    self.start_watcher(root);
+                }
+            }
+        }
         let inner = self.inner.clone();
         let _ = tokio::task::spawn_blocking(move || {
             {
@@ -576,6 +643,7 @@ impl LocalSearchIndex {
         let mut pending = lock(&self.inner.pending);
         pending.directories.clear();
         pending.reconcile.clear();
+        pending.named.clear();
         pending.generation += 1;
         drop(pending);
         lock(&self.inner.watchers).clear();
@@ -744,6 +812,70 @@ mod tests {
         index.notify(&root_path, Some(&directory.join("beta.txt")));
         eventually(&index, "beta", 1, 10).await;
         eventually(&index, "alpha", 0, 10).await;
+    }
+
+    #[tokio::test]
+    async fn a_burst_past_the_pending_limit_still_reaches_every_directory() {
+        let (root, index) = fixture(|_| {});
+        let root_path = habibi_platform::fsutil::resolve(root.path());
+        for i in 0..70 {
+            let directory = root_path.join(format!("folder-{i}"));
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::write(directory.join("overflow.txt"), "").unwrap();
+        }
+        index.ready().await;
+        assert_eq!(index.search("overflow", 50).await.len(), 50);
+        for i in 0..70 {
+            let file = root_path.join(format!("folder-{i}")).join("overflow.txt");
+            std::fs::remove_file(&file).unwrap();
+            index.notify(&root_path, Some(&file));
+        }
+        eventually(&index, "overflow", 0, 10).await;
+    }
+
+    #[tokio::test]
+    async fn a_directory_swapped_by_rename_is_rescanned_in_depth() {
+        let (root, index) = fixture(|_| {});
+        let root_path = habibi_platform::fsutil::resolve(root.path());
+        let directory = root_path.join("dir");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("alpha.txt"), "").unwrap();
+        index.ready().await;
+        assert_eq!(index.search("alpha", 12).await.len(), 1);
+        std::fs::rename(&directory, root_path.join("old")).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("beta.txt"), "").unwrap();
+        index.notify(&root_path, Some(&directory));
+        eventually(&index, "beta", 1, 10).await;
+        let alpha = index.search("alpha", 12).await;
+        assert_eq!(alpha.len(), 1);
+        assert_eq!(
+            alpha[0].path,
+            root_path.join("old").join("alpha.txt").to_string_lossy()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_watches_a_root_created_after_the_first_search_once() {
+        let parent = tempfile::tempdir().unwrap();
+        let missing = parent.path().join("later");
+        let (_root, index) = fixture(|options| {
+            options.watch = true;
+            options.roots.push(missing.clone());
+        });
+        index.ready().await;
+        if index.status()["watchers"] == 0 {
+            return; // recursive filesystem notifications unavailable
+        }
+        assert_eq!(index.status()["watchers"], 1);
+        std::fs::create_dir(&missing).unwrap();
+        std::fs::write(missing.join("gamma.txt"), "").unwrap();
+        index.refresh().await;
+        assert_eq!(index.search("gamma", 12).await.len(), 1);
+        assert_eq!(index.status()["watchers"], 2);
+        index.refresh().await;
+        assert_eq!(index.status()["watchers"], 2);
+        index.close();
     }
 
     #[tokio::test(flavor = "multi_thread")]
