@@ -171,6 +171,23 @@ async fn a_linked_disconnected_session_gets_its_engine_restarted_never_destroyed
 }
 
 #[tokio::test]
+async fn a_linked_session_stale_in_initializing_is_force_killed_but_never_deleted() {
+    let linked = json!({ "id": "1", "name": "habibi", "status": "initializing", "phone": "15550100", "engineLoaded": true });
+    let openwa = fake(vec![linked], Duration::from_millis(10));
+    openwa.client.session_state().await.unwrap();
+    // The engine finished and then reconnected on its own while nobody polled.
+    openwa.sessions.lock().unwrap()[0]["status"] = json!("ready");
+    openwa.sessions.lock().unwrap()[0]["status"] = json!("initializing");
+    pause().await;
+    let state = openwa.client.session_state().await.unwrap();
+    assert_eq!(state["session"]["id"], "1");
+    assert!(openwa.called("POST /api/sessions/1/force-kill"));
+    assert!(!openwa.called("DELETE /api/sessions/1"));
+    assert!(!openwa.called("POST /api/sessions"));
+    assert_eq!(openwa.sessions().len(), 1);
+}
+
+#[tokio::test]
 async fn restarting_a_disconnected_engine_is_throttled() {
     let openwa = fake(vec![session("1", "disconnected", false)], Duration::from_millis(10));
     openwa.client.session_state().await.unwrap();

@@ -200,6 +200,13 @@ impl OpenwaClient {
             self.maybe_restart_engine(&session).await;
             return Ok(Some(session));
         }
+        // A linked session passes through 'initializing' on every engine
+        // start, and the timer may predate this start. Deleting it would
+        // purge the link, so only stop its engine; a later check restarts it.
+        if truthy(session.get("phone")) {
+            let _ = self.request("POST", &format!("/api/sessions/{id}/force-kill"), None).await;
+            return Ok(Some(session));
+        }
         self.heal_stuck_session(&id).await;
         Ok(None)
     }
