@@ -390,3 +390,89 @@ async fn the_supervised_process_is_started_with_the_plan_and_stopped_on_shutdown
     let alive = unsafe { libc::kill(pid as i32, 0) } == 0;
     assert!(!alive, "the supervisor must be stopped on shutdown");
 }
+
+/// A runtime whose stand-in supervisor runs until it is stopped, with a
+/// health route answered by `healthy(check_number)`.
+#[cfg(unix)]
+fn supervised(root: &Path, healthy: impl Fn(usize) -> bool + Send + Sync + 'static) -> OpenwaRuntime {
+    use std::os::unix::fs::PermissionsExt;
+    let mut layout = layout(root);
+    write_tree(&layout.bundled_root);
+    let node = root.join("node");
+    std::fs::write(&node, "#!/bin/sh\ntrap 'exit 0' TERM\nwhile :; do sleep 0.05; done\n").unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let supervisor = root.join("openwa-supervisor.js");
+    std::fs::write(&supervisor, "").unwrap();
+    layout.node = Some(node);
+    layout.supervisor = Some(supervisor);
+    let checks = AtomicUsize::new(0);
+    let http = FakeHttp::new(move |_| {
+        if healthy(checks.fetch_add(1, Ordering::SeqCst)) {
+            Ok(HttpResponse { status: 200, body: b"{}".to_vec() })
+        } else {
+            Err(HttpError::Connect)
+        }
+    });
+    OpenwaRuntime::new(layout, http).quick()
+}
+
+#[cfg(unix)]
+fn child_pid(runtime: &OpenwaRuntime) -> u32 {
+    runtime.child.lock().unwrap().as_ref().unwrap().id()
+}
+
+#[cfg(unix)]
+fn running(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks whether the PID exists.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_slower_than_one_wait_is_not_killed_by_the_retry() {
+    let root = tempfile::tempdir().unwrap();
+    // The first prepare makes four checks (one before starting, three while
+    // waiting) and gives up; the service answers during the retry's wait.
+    let runtime = supervised(root.path(), |check| check >= 5);
+    assert_eq!(runtime.prepare().await["state"], "failed");
+    let first = child_pid(&runtime);
+    assert_eq!(runtime.prepare().await["state"], "ready");
+    assert_eq!(child_pid(&runtime), first, "the process still starting must be kept, not replaced");
+    assert!(running(first));
+    runtime.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn one_failed_health_check_does_not_restart_a_running_service() {
+    let root = tempfile::tempdir().unwrap();
+    // Check 0 fails (nothing started yet), check 2 is one slow answer from
+    // the service that is already up.
+    let runtime = supervised(root.path(), |check| check != 0 && check != 2);
+    assert_eq!(runtime.prepare().await["state"], "ready");
+    let first = child_pid(&runtime);
+    assert_eq!(runtime.prepare().await["state"], "ready");
+    assert_eq!(child_pid(&runtime), first, "a running service must not be restarted");
+    assert!(running(first));
+    runtime.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_process_that_never_answers_is_still_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let runtime = supervised(root.path(), |_| false);
+    assert_eq!(runtime.prepare().await["state"], "failed");
+    let first = child_pid(&runtime);
+    assert_eq!(runtime.prepare().await["state"], "failed");
+    let second = child_pid(&runtime);
+    assert_ne!(second, first, "a hung process is replaced after a full wait");
+    for _ in 0..100 {
+        if !running(first) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!running(first), "the hung process is stopped");
+    runtime.shutdown().await;
+}

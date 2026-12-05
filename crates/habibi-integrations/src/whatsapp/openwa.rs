@@ -50,6 +50,10 @@ pub struct OpenwaClient {
     stale_after: Duration,
     http: Arc<dyn HttpFetch>,
     healing: Mutex<Healing>,
+    /// Held for a whole read-then-create (or reset) of the session, so two
+    /// requests never both create one. Always taken before `healing`, which
+    /// is never held across an await.
+    session_lock: tokio::sync::Mutex<()>,
 }
 
 fn id_of(session: &Value) -> String {
@@ -79,6 +83,7 @@ impl OpenwaClient {
             stale_after,
             http,
             healing: Mutex::new(Healing::default()),
+            session_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -213,6 +218,7 @@ impl OpenwaClient {
 
     /// `{ service: true, session, qrCode }`.
     pub async fn session_state(&self) -> Result<Value, String> {
+        let _session = self.session_lock.lock().await;
         // A session just healed away is recreated immediately (not left null
         // for the caller to notice and retry): the setup UI's own poll loop
         // only keeps polling while it sees a truthy session.
@@ -232,6 +238,7 @@ impl OpenwaClient {
     }
 
     pub async fn ensure_session(&self) -> Result<(), String> {
+        let _session = self.session_lock.lock().await;
         // current_session() already attempts a throttled engine restart for
         // any session it returns, so no extra start here.
         if self.current_session().await?.is_none() {
@@ -245,6 +252,7 @@ impl OpenwaClient {
     /// already stuck, so force-killing even a disconnected session here is an
     /// acceptable, explicitly requested trade against re-scanning a QR code.
     pub async fn force_reset(&self) -> Result<(), String> {
+        let _session = self.session_lock.lock().await;
         let session = self.sessions().await?;
         *self.healing() = Healing::default();
         if let Some(session) = session {

@@ -2,10 +2,13 @@
 //! ensure_session() and force_reset() drive, including the force-kill +
 //! delete + recreate sequence.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use async_trait::async_trait;
+use tokio::sync::Notify;
 
 use super::*;
-use crate::http::HttpResponse;
+use crate::http::{HttpRequest, HttpResponse};
 use crate::testing::FakeHttp;
 
 struct FakeOpenwa {
@@ -36,7 +39,55 @@ fn workspace_with_key() -> tempfile::TempDir {
     workspace
 }
 
+/// Holds the first session create until `release`, so a test can run
+/// another request while it is in flight.
+struct PausedCreate {
+    inner: Arc<FakeHttp>,
+    paused: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl HttpFetch for PausedCreate {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        if request.method == "POST" && request.url.ends_with("/api/sessions") && !self.paused.swap(true, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.send(request).await
+    }
+}
+
+impl PausedCreate {
+    /// Once the first create is in flight, give the other request every
+    /// chance to run before letting that create through.
+    async fn release_after_others(&self) {
+        self.entered.notified().await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        self.release.notify_one();
+    }
+}
+
+fn paused_fake(initial: Vec<Value>) -> (FakeOpenwa, Arc<PausedCreate>) {
+    let gate = Arc::new(Mutex::new(None));
+    let slot = gate.clone();
+    let openwa = fake_with(initial, Duration::from_secs(60), move |inner| {
+        let paused = Arc::new(PausedCreate { inner, paused: AtomicBool::new(false), entered: Notify::new(), release: Notify::new() });
+        *slot.lock().unwrap() = Some(paused.clone());
+        paused
+    });
+    let gate = gate.lock().unwrap().clone().unwrap();
+    (openwa, gate)
+}
+
 fn fake(initial: Vec<Value>, stale_after: Duration) -> FakeOpenwa {
+    fake_with(initial, stale_after, |http| http)
+}
+
+fn fake_with(initial: Vec<Value>, stale_after: Duration, transport: impl FnOnce(Arc<FakeHttp>) -> Arc<dyn HttpFetch>) -> FakeOpenwa {
     let sessions = Arc::new(Mutex::new(initial));
     let calls = Arc::new(Mutex::new(Vec::new()));
     let next_id = Arc::new(AtomicU64::new(100));
@@ -54,6 +105,10 @@ fn fake(initial: Vec<Value>, stale_after: Duration) -> FakeOpenwa {
             ("GET", [""]) => send(200, Some(Value::Array(sessions.clone()))),
             ("POST", [""]) => {
                 let body: Value = serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}")).unwrap();
+                // Session names are unique in OpenWA.
+                if sessions.iter().any(|item| item["name"] == body["name"]) {
+                    return send(409, Some(json!({ "error": "conflict" })));
+                }
                 let created = json!({ "id": next_id.fetch_add(1, Ordering::SeqCst).to_string(), "name": body["name"], "status": "created", "engineLoaded": false });
                 sessions.push(created.clone());
                 send(201, Some(created))
@@ -75,7 +130,7 @@ fn fake(initial: Vec<Value>, stale_after: Duration) -> FakeOpenwa {
         }
     });
     let workspace = workspace_with_key();
-    let client = OpenwaClient::with_options(workspace.path().to_path_buf(), http, "http://openwa.test", stale_after);
+    let client = OpenwaClient::with_options(workspace.path().to_path_buf(), transport(http), "http://openwa.test", stale_after);
     FakeOpenwa { sessions, calls, client, _workspace: workspace }
 }
 
@@ -216,4 +271,26 @@ async fn force_reset_clears_staleness_so_the_fresh_session_is_not_re_healed() {
     let state = openwa.client.session_state().await.unwrap();
     assert_ne!(state["session"]["id"], "1");
     assert_eq!(openwa.calls().iter().filter(|call| call.contains("force-kill")).count(), 1);
+}
+
+#[tokio::test]
+async fn two_requests_that_both_find_no_session_create_only_one() {
+    let (openwa, gate) = paused_fake(Vec::new());
+    let (first, second, ()) = tokio::join!(openwa.client.session_state(), openwa.client.session_state(), gate.release_after_others());
+    assert!(first.is_ok(), "{first:?}");
+    assert!(second.is_ok(), "{second:?}");
+    assert_eq!(first.unwrap()["session"]["id"], second.unwrap()["session"]["id"]);
+    assert_eq!(openwa.sessions().len(), 1);
+}
+
+#[tokio::test]
+async fn a_status_check_during_a_reset_does_not_fail_the_reset() {
+    let (openwa, gate) = paused_fake(vec![session("1", "disconnected", true)]);
+    // The reset has deleted the old session and its create is in flight
+    // when the status check runs.
+    let (reset, state, ()) = tokio::join!(openwa.client.force_reset(), openwa.client.session_state(), gate.release_after_others());
+    assert!(reset.is_ok(), "{reset:?}");
+    assert!(state.is_ok(), "{state:?}");
+    assert_eq!(openwa.sessions().len(), 1);
+    assert_ne!(openwa.sessions()[0]["id"], "1");
 }

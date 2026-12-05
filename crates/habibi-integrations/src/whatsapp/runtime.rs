@@ -437,18 +437,40 @@ impl OpenwaRuntime {
 
     async fn start_and_wait(&self) -> Value {
         self.notify(status("starting"));
-        if !self.healthy().await && !self.start() {
-            return failed("The WhatsApp service did not become ready.");
+        let ready = || json!({ "state": "ready", "ok": true });
+        if !self.healthy().await {
+            // One failed check does not mean our own process is gone: it may
+            // still be starting, or be up and slow to answer. Give it a full
+            // wait and replace it only when that ends without an answer.
+            if self.child_running() && self.wait_ready().await {
+                return ready();
+            }
+            if !self.start() {
+                return failed("The WhatsApp service did not become ready.");
+            }
         }
+        if self.wait_ready().await {
+            return ready();
+        }
+        failed("The WhatsApp service did not become ready.")
+    }
+
+    /// Whether the process this runtime started has not exited.
+    fn child_running(&self) -> bool {
+        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    }
+
+    async fn wait_ready(&self) -> bool {
         for attempt in 0..self.ready_attempts {
             if self.healthy().await {
-                return json!({ "state": "ready", "ok": true });
+                return true;
             }
             if attempt + 1 < self.ready_attempts {
                 tokio::time::sleep(self.poll_interval).await;
             }
         }
-        failed("The WhatsApp service did not become ready.")
+        false
     }
 
     /// Spawn OpenWA through the supervisor; false when it cannot be started.
@@ -457,10 +479,11 @@ impl OpenwaRuntime {
         let Some(ComponentParts { node, supervisor, openwa: root }) = self.layout.service() else {
             return false;
         };
-        // Reaching this point means the health check just failed, so nothing
-        // at this port answered as our service — but a stale, orphaned
-        // instance can still be bound to it. Free the port before spawning
-        // rather than letting a fresh EADDRINUSE happen silently.
+        // Reaching this point means nothing at this port answered as our
+        // service, and a process of ours that was still running had a full
+        // wait to do so — but a stale, orphaned instance can still be bound
+        // to the port. Free it before spawning rather than letting a fresh
+        // EADDRINUSE happen silently.
         if let Some(mut previous) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             terminate(&mut previous);
             // Reap it off the async workers; the supervisor exits within ~2 s.
