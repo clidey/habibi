@@ -105,20 +105,34 @@ impl Flow {
         self.lock().done
     }
 
-    /// Settle once: stop the listener and timer and publish the result.
-    fn finish(&self, result: Value) {
+    /// Settle once: stop the listener and timer. `true` for the one caller
+    /// that settled the flow, who alone publishes its result; from here the
+    /// timer and a cancel can no longer change the outcome.
+    fn claim(&self) -> bool {
         let tasks = {
             let mut state = self.lock();
             if state.done {
-                return;
+                return false;
             }
             state.done = true;
             std::mem::take(&mut state.tasks)
         };
-        // `send_replace` stores the value even when nobody is waiting yet.
-        self.result.send_replace(Some(result));
         for task in tasks {
             task.abort();
+        }
+        true
+    }
+
+    /// The result of a flow this caller claimed.
+    fn publish(&self, result: Value) {
+        // `send_replace` stores the value even when nobody is waiting yet.
+        self.result.send_replace(Some(result));
+    }
+
+    /// Settle and publish, unless the flow is already settled.
+    fn finish(&self, result: Value) {
+        if self.claim() {
+            self.publish(result);
         }
     }
 }
@@ -483,38 +497,42 @@ impl Callback {
             respond(&mut stream, 400, None, "Sign-in cancelled. Return to Habibi.").await;
             return self.flow.finish(failure());
         };
-        match self.complete(&code).await {
+        const COULD_NOT_FINISH: &str = "Could not finish sign-in. Return to Habibi and try again.";
+        let exchange = [
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", self.redirect.as_str()),
+            ("code_verifier", self.verifier.as_str()),
+        ];
+        let Ok(tokens) = self.auth.exchange(&self.meta, &exchange).await else {
+            respond(&mut stream, 400, None, COULD_NOT_FINISH).await;
+            return self.flow.finish(failure());
+        };
+        // Settle before saving: a sign-in that was cancelled or expired
+        // during the exchange saves nothing, and one that reaches the save
+        // can no longer be reported as failed while its tokens are kept.
+        if !self.flow.claim() {
+            return respond(&mut stream, 400, None, COULD_NOT_FINISH).await;
+        }
+        match self.save(tokens).await {
             Ok(location) => {
                 respond(&mut stream, 302, Some(&location), "").await;
-                self.flow.finish(json!({ "ok": true }));
+                self.flow.publish(json!({ "ok": true }));
             }
             Err(()) => {
-                respond(&mut stream, 400, None, "Could not finish sign-in. Return to Habibi and try again.").await;
-                self.flow.finish(failure());
+                respond(&mut stream, 400, None, COULD_NOT_FINISH).await;
+                self.flow.publish(failure());
             }
         }
     }
 
-    async fn complete(&self, code: &str) -> Result<String, ()> {
+    /// Save and cache the tokens of a sign-in this callback has claimed.
+    async fn save(&self, tokens: Tokens) -> Result<String, ()> {
         let auth = &self.auth;
-        let tokens = auth
-            .exchange(
-                &self.meta,
-                &[
-                    ("grant_type", "authorization_code"),
-                    ("code", code),
-                    ("redirect_uri", &self.redirect),
-                    ("code_verifier", &self.verifier),
-                ],
-            )
-            .await?;
-        if self.flow.done() {
-            return Err(());
-        }
+        // A refresh already in flight holds the previous session's tokens;
+        // waiting for it keeps it from writing them over this sign-in.
+        let _refreshing = auth.refreshing.lock().await;
         auth.store.set(&self.host, &tokens).await?;
-        if self.flow.done() {
-            return Err(());
-        }
         (auth.on_connected)(&self.host);
         *auth.cached.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.host.clone(), tokens));
         connected_url(&self.host)

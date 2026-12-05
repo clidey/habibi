@@ -1,7 +1,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use tokio::sync::Notify;
+
 use super::*;
+use crate::http::{HttpError, HttpResponse};
 use crate::testing::{FakeHttp, json_response};
+use crate::whodb::store::SecretStore;
 use crate::whodb::store::tests::MemorySecrets;
 
 struct Fixture {
@@ -13,7 +17,66 @@ struct Fixture {
     opened: Arc<Mutex<Vec<String>>>,
 }
 
+/// Lets a test hold one call (a token refresh, a credential write) in
+/// flight: `entered` fires when the call arrives, `release` lets it go on.
+#[derive(Default)]
+struct Gate {
+    entered: Notify,
+    release: Notify,
+}
+
+impl Gate {
+    async fn pass(&self) {
+        self.entered.notify_one();
+        self.release.notified().await;
+    }
+}
+
+/// Holds every refresh grant at the gate before answering it.
+struct GatedRefresh {
+    inner: Arc<FakeHttp>,
+    gate: Arc<Gate>,
+}
+
+#[async_trait]
+impl HttpFetch for GatedRefresh {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let refresh = request.body.as_deref().is_some_and(|body| String::from_utf8_lossy(body).contains("grant_type=refresh_token"));
+        if refresh {
+            self.gate.pass().await;
+        }
+        self.inner.send(request).await
+    }
+}
+
+/// Holds every credential write at the gate before storing it.
+struct GatedSecrets {
+    inner: Arc<MemorySecrets>,
+    gate: Arc<Gate>,
+}
+
+#[async_trait]
+impl SecretStore for GatedSecrets {
+    async fn get(&self, account: &str) -> Option<String> {
+        self.inner.get(account).await
+    }
+
+    async fn set(&self, account: &str, secret: &str) -> Result<(), ()> {
+        self.gate.pass().await;
+        self.inner.set(account, secret).await
+    }
+}
+
 fn fixture(token_endpoint: &'static str, timeout: Duration) -> Fixture {
+    fixture_with(token_endpoint, timeout, |http| http, |secrets| secrets)
+}
+
+fn fixture_with(
+    token_endpoint: &'static str,
+    timeout: Duration,
+    transport: impl FnOnce(Arc<FakeHttp>) -> Arc<dyn HttpFetch>,
+    storage: impl FnOnce(Arc<MemorySecrets>) -> Arc<dyn SecretStore>,
+) -> Fixture {
     let clock = Arc::new(AtomicU64::new(1));
     let http = FakeHttp::new(move |request| {
         let url = request.url.as_str();
@@ -29,13 +92,13 @@ fn fixture(token_endpoint: &'static str, timeout: Duration) -> Fixture {
         }
     });
     let secrets = Arc::new(MemorySecrets::default());
-    let store = TokenStore::new(secrets.clone());
+    let store = TokenStore::new(storage(secrets.clone()));
     let connected = Arc::new(Mutex::new(Vec::new()));
     let opened = Arc::new(Mutex::new(Vec::new()));
     let (connected_log, opened_log) = (connected.clone(), opened.clone());
     let auth = WhoDbAuth::new(
         store.clone(),
-        http.clone(),
+        transport(http.clone()),
         Arc::new(move |host| connected_log.lock().unwrap().push(host.to_string())),
         Arc::new(move |url| {
             opened_log.lock().unwrap().push(url.to_string());
@@ -178,4 +241,102 @@ async fn refresh_is_lazy_and_rotated_refresh_tokens_stay_in_credential_storage()
     assert_eq!(f.auth.token(host).await.unwrap(), token);
     assert_eq!(f.http.requests.lock().unwrap().len(), count);
     assert!(matches!(f.auth.token("https://other.test").await, Err(WhoDbError::SignInRequired)));
+}
+
+/// Starts a sign-in and returns its id and the callback request the browser
+/// would send for a successful one.
+async fn begin_sign_in(f: &Fixture) -> (String, String, u16) {
+    let login = f.auth.begin("").await;
+    assert_eq!(login["ok"], true);
+    let url = Url::parse(login["url"].as_str().unwrap()).unwrap();
+    let port = Url::parse(&param(&url, "redirect_uri")).unwrap().port().unwrap();
+    let target = format!("/?state={}&code=one-time-code", param(&url, "state"));
+    (login["id"].as_str().unwrap().to_string(), target, port)
+}
+
+#[tokio::test]
+async fn a_refresh_in_flight_does_not_replace_a_new_sign_in() {
+    let gate = Arc::new(Gate::default());
+    let refresh_gate = gate.clone();
+    let f = fixture_with(
+        "https://auth.example.test/token",
+        Duration::from_secs(5),
+        move |inner| Arc::new(GatedRefresh { inner, gate: refresh_gate }),
+        |secrets| secrets,
+    );
+    let host = "https://app.whodb.com";
+    let expired = Tokens { access_token: "expired".into(), refresh_token: "old-refresh-secret".into(), expires_at: 0.0 };
+    f.store.set(host, &expired).await.unwrap();
+
+    // A request starts refreshing the old session and its grant is in flight.
+    let auth = f.auth.clone();
+    let refreshing = tokio::spawn(async move { auth.token(host).await });
+    gate.entered.notified().await;
+
+    // Meanwhile the user signs in again; the browser reaches the callback.
+    let (id, target, port) = begin_sign_in(&f).await;
+    let callback = tokio::spawn(async move { get(&target, port, None).await });
+    let exchanged = |f: &Fixture| {
+        f.http.requests.lock().unwrap().iter().any(|request| {
+            request.body.as_deref().is_some_and(|body| String::from_utf8_lossy(body).contains("grant_type=authorization_code"))
+        })
+    };
+    for _ in 0..200 {
+        if exchanged(&f) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(exchanged(&f));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    gate.release.notify_one();
+    let refreshed = refreshing.await.unwrap().unwrap();
+    assert_eq!(callback.await.unwrap().unwrap().0, 302);
+    assert_eq!(f.auth.wait(&id).await, json!({ "ok": true }));
+    let saved = f.store.get(host).await.unwrap();
+    assert_ne!(saved.access_token, refreshed, "the old session's refresh must not replace the new sign-in");
+    assert_eq!(f.auth.token(host).await.unwrap(), saved.access_token, "the session in use is the one that is saved");
+}
+
+#[tokio::test]
+async fn a_sign_in_reported_as_failed_never_leaves_its_tokens_saved() {
+    let gate = Arc::new(Gate::default());
+    let write_gate = gate.clone();
+    let f = fixture_with(
+        "https://auth.example.test/token",
+        Duration::from_secs(5),
+        |http| http,
+        move |inner| Arc::new(GatedSecrets { inner, gate: write_gate }),
+    );
+    let (id, target, port) = begin_sign_in(&f).await;
+    let callback = tokio::spawn(async move { get(&target, port, None).await });
+    // The code is exchanged and the credential write is in flight when the
+    // user cancels.
+    gate.entered.notified().await;
+    assert_eq!(f.auth.cancel(&id)["ok"], true);
+    gate.release.notify_one();
+    let (status, _) = callback.await.unwrap().unwrap();
+    let result = f.auth.wait(&id).await;
+    let saved = f.secrets.values.lock().unwrap().contains_key("https://app.whodb.com");
+    assert_eq!(result["ok"], saved, "the reported result and the credential store must agree");
+    // Past the code exchange the sign-in is already settled, so the late
+    // cancel changes nothing and the browser and the app both see success.
+    assert_eq!(result, json!({ "ok": true }));
+    assert_eq!(status, 302);
+    assert_eq!(*f.connected.lock().unwrap(), vec!["https://app.whodb.com".to_string()]);
+}
+
+#[tokio::test]
+async fn a_sign_in_cancelled_before_its_code_is_exchanged_saves_nothing() {
+    let f = fixture("https://auth.example.test/token", Duration::from_secs(5));
+    let (id, target, port) = begin_sign_in(&f).await;
+    f.auth.cancel(&id);
+    assert_eq!(f.auth.wait(&id).await["ok"], false);
+    // The listener may already be closed; a callback that still gets through is refused.
+    if let Ok((status, _)) = get(&target, port, None).await {
+        assert_eq!(status, 400);
+    }
+    assert!(f.secrets.values.lock().unwrap().is_empty());
+    assert!(f.connected.lock().unwrap().is_empty());
 }
