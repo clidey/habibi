@@ -1089,3 +1089,80 @@ async fn google_sign_in_without_a_refresh_token_fails_cleanly() {
     assert!(h.secrets.0.lock().unwrap().is_empty());
     assert_eq!(h.get("/api/calendar/accounts").await["accounts"], json!([]));
 }
+
+/// Answer the code exchange and the probe for `me@gmail.com`, then run one
+/// sign-in with the user's own OAuth client to its end.
+async fn sign_in(h: &Harness) -> Value {
+    h.google.route(
+        "POST /token",
+        200,
+        json!({ "access_token": "at", "refresh_token": "rt-new", "expires_in": 3600 }),
+    );
+    h.google.route(
+        "GET /calendar/v3/users/me/calendarList/primary",
+        200,
+        json!({ "id": "me@gmail.com" }),
+    );
+    let started = h
+        .post(
+            "/api/calendar/accounts/google",
+            json!({ "clientId": "cid", "clientSecret": "GOCSPX-s" }),
+        )
+        .await;
+    redirect(started["url"].as_str().unwrap(), "c").await;
+    wait_for(h, started["flow"].as_str().unwrap()).await
+}
+
+fn fail_account_writes(h: &Harness) {
+    h.service
+        .inner
+        .accounts
+        .fail_writes
+        .store(true, Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn a_google_sign_in_that_cannot_be_saved_leaves_no_secrets() {
+    let h = harness(None);
+    fail_account_writes(&h);
+    let status = sign_in(&h).await;
+    assert_eq!(status["status"], "failed");
+    assert_eq!(status["error"], "Could not save the account.");
+    assert_eq!(h.get("/api/calendar/accounts").await["accounts"], json!([]));
+    assert!(
+        h.secrets.0.lock().unwrap().is_empty(),
+        "nothing refers to these secrets: {:?}",
+        h.secrets.0.lock().unwrap().keys()
+    );
+}
+
+#[tokio::test]
+async fn a_failed_reconnect_keeps_the_listed_accounts_secrets() {
+    let h = harness(None);
+    let id = h.add_google();
+    fail_account_writes(&h);
+    let status = sign_in(&h).await;
+    assert_eq!(status["status"], "failed");
+    assert!(
+        h.secrets.get(&format!("google:{id}:refresh")).is_some(),
+        "the account is still listed, so it keeps a sign-in"
+    );
+}
+
+#[tokio::test]
+async fn an_account_that_cannot_be_removed_keeps_its_secrets() {
+    let h = harness(None);
+    let id = h.add_caldav();
+    fail_account_writes(&h);
+    assert_eq!(
+        h.post("/api/calendar/accounts/remove", json!({ "id": id }))
+            .await,
+        json!({ "ok": false, "error": "Could not remove the account." })
+    );
+    assert_eq!(
+        h.secrets.get(&format!("caldav:{id}:password")).as_deref(),
+        Some("pw")
+    );
+    let listed = h.get("/api/calendar/accounts").await;
+    assert_eq!(listed["accounts"][0]["connected"], true, "{listed}");
+}

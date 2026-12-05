@@ -109,6 +109,9 @@ struct AccountsFile {
 pub struct AccountStore {
     path: PathBuf,
     lock: Mutex<()>,
+    /// Tests set this to make every write fail, as a full disk would.
+    #[cfg(test)]
+    pub fail_writes: std::sync::atomic::AtomicBool,
 }
 
 impl AccountStore {
@@ -116,7 +119,17 @@ impl AccountStore {
         Self {
             path,
             lock: Mutex::new(()),
+            #[cfg(test)]
+            fail_writes: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    fn write_file(&self, file: &AccountsFile) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("write refused"));
+        }
+        write_private(&self.path, file)
     }
 
     fn read_file(&self) -> AccountsFile {
@@ -155,7 +168,7 @@ impl AccountStore {
             Some(index) => file.accounts[index] = value,
             None => file.accounts.push(value),
         }
-        write_private(&self.path, &file)
+        self.write_file(&file)
     }
 
     pub fn remove(&self, id: &str) -> std::io::Result<bool> {
@@ -167,7 +180,7 @@ impl AccountStore {
         if file.accounts.len() == before {
             return Ok(false);
         }
-        write_private(&self.path, &file).map(|()| true)
+        self.write_file(&file).map(|()| true)
     }
 }
 

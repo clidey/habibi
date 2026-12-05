@@ -217,11 +217,30 @@ async fn finish_google(
             .unwrap_or_else(now_label),
         ..Account::default()
     };
+    let client_secret = client.secret.as_deref().filter(|_| source == CLIENT_OWN);
+    let saved = save_google(inner, &account, &refresh, client_secret);
+    // A new account that was not saved is not listed, so nothing could ever
+    // remove what this sign-in put in the credential store.
+    if saved.is_err() && existing.is_none() {
+        for purpose in ["refresh", "client-secret"] {
+            inner.options.secrets.delete(&account.secret_name(purpose));
+        }
+    }
+    saved?;
+    Ok(account.public_json(true))
+}
+
+fn save_google(
+    inner: &Inner,
+    account: &Account,
+    refresh: &str,
+    client_secret: Option<&str>,
+) -> Result<(), &'static str> {
     let secrets = &inner.options.secrets;
-    if !secrets.set(&account.secret_name("refresh"), &refresh) {
+    if !secrets.set(&account.secret_name("refresh"), refresh) {
         return Err("Could not save the sign-in in the system credential store.");
     }
-    match client.secret.as_deref().filter(|_| source == CLIENT_OWN) {
+    match client_secret {
         Some(secret) => {
             if !secrets.set(&account.secret_name("client-secret"), secret) {
                 return Err("Could not save the sign-in in the system credential store.");
@@ -234,9 +253,8 @@ async fn finish_google(
     inner.tokens.forget(&account.id);
     inner
         .accounts
-        .upsert(&account)
-        .map_err(|_| "Could not save the account.")?;
-    Ok(account.public_json(true))
+        .upsert(account)
+        .map_err(|_| "Could not save the account.")
 }
 
 pub fn google_status(inner: &Inner, flow: &str) -> ApiResponse {
@@ -385,12 +403,14 @@ pub fn remove(inner: &Inner, body: &Value) -> ApiResponse {
     let Some(account) = inner.accounts.get(&id) else {
         return ApiResponse::error("That account is not connected.");
     };
+    // The record goes first: an account that is still listed keeps its
+    // credentials.
+    if inner.accounts.remove(&account.id).is_err() {
+        return ApiResponse::error("Could not remove the account.");
+    }
     for purpose in ["refresh", "client-secret", "password"] {
         inner.options.secrets.delete(&account.secret_name(purpose));
     }
     inner.tokens.forget(&account.id);
-    match inner.accounts.remove(&account.id) {
-        Ok(_) => ApiResponse::json(&json!({ "ok": true })),
-        Err(_) => ApiResponse::error("Could not remove the account."),
-    }
+    ApiResponse::json(&json!({ "ok": true }))
 }
