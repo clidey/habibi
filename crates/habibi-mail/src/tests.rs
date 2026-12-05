@@ -966,3 +966,88 @@ async fn a_failed_token_exchange_shows_a_fixed_message() {
     assert!(!page.contains("provider text"));
     assert_eq!(h.secret("refresh:zoho"), None);
 }
+
+/// Configure Gmail and Zoho on two different loopback ports.
+async fn two_redirects(h: &Harness) -> (u16, u16) {
+    let (gmail, zoho) = (free_port(), free_port());
+    for (provider, port) in [("gmail", gmail), ("zoho", zoho)] {
+        let redirect = format!("http://127.0.0.1:{port}/api/mail/oauth/callback");
+        h.post(
+            "/api/mail/configure",
+            json!({ "provider": provider, "clientId": "id", "clientSecret": "shh", "redirectUri": redirect }),
+        )
+        .await;
+    }
+    (gmail, zoho)
+}
+
+const OTHER_SIGN_IN: &str =
+    "Another mail sign-in is waiting on a different redirect address. Finish it, or try again in ten minutes.";
+
+#[tokio::test]
+async fn a_sign_in_on_another_redirect_does_not_close_a_pending_one() {
+    let (token_url, _request) = token_server(r#"{"access_token":"a","refresh_token":"gmail-refresh"}"#).await;
+    let h = harness_with(inbox_fixture(), Some(token_url)).await;
+    let (gmail, zoho) = two_redirects(&h).await;
+
+    let first = h.post("/api/mail/authorize", json!({ "provider": "gmail" })).await;
+    let state = query_value(first["url"].as_str().unwrap(), "state");
+    // Gmail's consent page is open: its listener must stay.
+    let second = h.post("/api/mail/authorize", json!({ "provider": "zoho" })).await;
+    assert_eq!(second, json!({ "ok": false, "error": OTHER_SIGN_IN }));
+    assert_eq!(h.opened.lock().unwrap().len(), 1, "no second consent page opens");
+    assert!(TcpStream::connect(("127.0.0.1", zoho)).await.is_err());
+
+    let done = http_get(
+        gmail,
+        &format!("127.0.0.1:{gmail}"),
+        &format!("/api/mail/oauth/callback?code=c&state={state}"),
+    )
+    .await;
+    assert!(done.starts_with("HTTP/1.1 200"), "{done}");
+    assert_eq!(h.secret("refresh:gmail").as_deref(), Some("gmail-refresh"));
+
+    // With Gmail finished, Zoho can sign in on its own address.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let retried = h.post("/api/mail/authorize", json!({ "provider": "zoho" })).await;
+    assert_eq!(retried["ok"], true, "{retried}");
+    assert!(
+        http_get(zoho, &format!("127.0.0.1:{zoho}"), "/favicon.ico").await.starts_with("HTTP/1.1 404"),
+        "the Zoho listener answers"
+    );
+}
+
+#[tokio::test]
+async fn a_sign_in_on_another_redirect_does_not_cut_off_a_callback_in_progress() {
+    let token = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let token_url = format!("http://{}/token", token.local_addr().unwrap());
+    let h = harness_with(inbox_fixture(), Some(token_url)).await;
+    let (gmail, _zoho) = two_redirects(&h).await;
+
+    let first = h.post("/api/mail/authorize", json!({ "provider": "gmail" })).await;
+    let state = query_value(first["url"].as_str().unwrap(), "state");
+    let browser = tokio::spawn(async move {
+        http_get(gmail, &format!("127.0.0.1:{gmail}"), &format!("/api/mail/oauth/callback?code=c&state={state}")).await
+    });
+    // The state is spent and the code is at the provider: the exchange is under way.
+    let (mut exchange, _) = token.accept().await.unwrap();
+    let second = h.post("/api/mail/authorize", json!({ "provider": "zoho" })).await;
+    assert_eq!(second, json!({ "ok": false, "error": OTHER_SIGN_IN }));
+
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !String::from_utf8_lossy(&request).contains("code_verifier=") {
+        let read = exchange.read(&mut chunk).await.unwrap();
+        assert!(read > 0, "the token request was cut off");
+        request.extend_from_slice(&chunk[..read]);
+    }
+    let reply = r#"{"access_token":"a","refresh_token":"gmail-refresh"}"#;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+        reply.len()
+    );
+    exchange.write_all(response.as_bytes()).await.unwrap();
+    let done = browser.await.unwrap();
+    assert!(done.starts_with("HTTP/1.1 200"), "{done}");
+    assert_eq!(h.secret("refresh:gmail").as_deref(), Some("gmail-refresh"));
+}

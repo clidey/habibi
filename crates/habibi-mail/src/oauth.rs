@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,7 +40,26 @@ struct Active {
     address: SocketAddr,
     authority: String,
     path: String,
+    /// Callbacks this listener is answering right now.
+    answering: Arc<AtomicUsize>,
     task: JoinHandle<()>,
+}
+
+/// Counts a callback as in progress until it is dropped, even if the task
+/// answering it is cancelled.
+struct Answering(Arc<AtomicUsize>);
+
+impl Answering {
+    fn start(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A loopback redirect URI split into what the listener needs.
@@ -173,8 +193,19 @@ impl OAuth {
             if current.address == address && current.authority == redirect.authority && current.path == redirect.path {
                 return Ok(());
             }
+            // Closing it would leave that sign-in's redirect unanswered, or
+            // drop a code that is already being exchanged.
+            if self.in_use(current) {
+                return Err(
+                    "Another mail sign-in is waiting on a different redirect address. Finish it, or try again in ten minutes."
+                        .into(),
+                );
+            }
             current.task.abort();
         }
+        // Whatever was there is finished or aborted; it must not look like a
+        // running listener if the bind below fails.
+        *active = None;
         let busy = || {
             format!(
                 "Port {} is in use, so Habibi cannot receive the sign-in. Close the app using it and try again.",
@@ -184,17 +215,38 @@ impl OAuth {
         let listener = std::net::TcpListener::bind(address).map_err(|_| busy())?;
         listener.set_nonblocking(true).map_err(|_| busy())?;
         let listener = TcpListener::from_std(listener).map_err(|_| busy())?;
-        let task = tokio::spawn(Arc::clone(self).serve(listener, redirect.authority.clone(), redirect.path.clone()));
-        *active = Some(Active { address, authority: redirect.authority.clone(), path: redirect.path.clone(), task });
+        let answering = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn(Arc::clone(self).serve(
+            listener,
+            redirect.authority.clone(),
+            redirect.path.clone(),
+            Arc::clone(&answering),
+        ));
+        *active =
+            Some(Active { address, authority: redirect.authority.clone(), path: redirect.path.clone(), answering, task });
         Ok(())
     }
 
-    async fn serve(self: Arc<Self>, listener: TcpListener, authority: String, path: String) {
+    /// Whether a sign-in still depends on this listener: an unexpired request
+    /// that redirects to it, or a callback it is answering.
+    fn in_use(&self, listener: &Active) -> bool {
+        let now = Instant::now();
+        // Requests first: a callback counts itself before it takes its request.
+        let waiting = self.pending().values().any(|request| {
+            request.expires_at >= now
+                && loopback_redirect(&request.redirect_uri)
+                    .is_some_and(|redirect| redirect.authority == listener.authority && redirect.path == listener.path)
+        });
+        waiting || listener.answering.load(Ordering::SeqCst) > 0
+    }
+
+    async fn serve(self: Arc<Self>, listener: TcpListener, authority: String, path: String, answering: Arc<AtomicUsize>) {
         // Recheck regularly so a request completed through the IPC route, or
         // one that expired, also closes the listener.
         while self.has_pending() {
             let accepted = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await;
             let Ok(Ok((stream, _))) = accepted else { continue };
+            let _answering = Answering::start(&answering);
             self.answer(stream, &authority, &path).await;
         }
     }
