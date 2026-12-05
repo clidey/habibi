@@ -128,6 +128,23 @@ struct Inner {
     /// One watcher per root, keyed by the configured root path.
     watchers: Mutex<Vec<(PathBuf, notify::RecommendedWatcher)>>,
     runtime: Mutex<Option<tokio::runtime::Handle>>,
+    /// Called with each directory a walk is about to list.
+    #[cfg(test)]
+    before_listing: Hook,
+    /// Called once a rescan notification has flagged its root.
+    #[cfg(test)]
+    after_rescan_flag: Hook,
+}
+
+#[cfg(test)]
+type Hook = Mutex<Option<Arc<dyn Fn(&Path) + Send + Sync>>>;
+
+#[cfg(test)]
+fn run_hook(hook: &Hook, path: &Path) {
+    let hook = lock(hook).clone();
+    if let Some(hook) = hook {
+        hook(path);
+    }
 }
 
 #[derive(Clone)]
@@ -178,8 +195,15 @@ impl Inner {
         directory.to_string_lossy().into_owned()
     }
 
-    /// Breadth-first listing of `start` (one level unless `recursive`).
+    /// Breadth-first listing of `start` (one level unless `recursive`) into
+    /// the live index.
     fn walk(&self, start: &Path, recursive: bool) {
+        self.walk_into(&self.state, start, recursive);
+    }
+
+    /// The same listing into `target`: the live index, or one being built
+    /// aside to replace it.
+    fn walk_into(&self, target: &Mutex<State>, start: &Path, recursive: bool) {
         let Some(root) = self.root_of(start).cloned() else {
             return;
         };
@@ -202,9 +226,11 @@ impl Inner {
             cursor += 1;
             directories += 1;
             if directories > self.options.max_directories {
-                lock(&self.state).truncated = true;
+                lock(target).truncated = true;
                 break;
             }
+            #[cfg(test)]
+            run_hook(&self.before_listing, &directory);
             let Ok(listing) = std::fs::read_dir(&directory) else {
                 continue;
             };
@@ -215,7 +241,7 @@ impl Inner {
                 if !self.allowed(&file) || kind.is_symlink() {
                     continue;
                 }
-                let mut state = lock(&self.state);
+                let mut state = lock(target);
                 if state.closed {
                     return;
                 }
@@ -366,6 +392,10 @@ impl LocalSearchIndex {
                 work: tokio::sync::Mutex::new(()),
                 watchers: Mutex::new(Vec::new()),
                 runtime: Mutex::new(None),
+                #[cfg(test)]
+                before_listing: Mutex::new(None),
+                #[cfg(test)]
+                after_rescan_flag: Mutex::new(None),
             }),
         }
     }
@@ -377,8 +407,7 @@ impl LocalSearchIndex {
         let inner = &self.inner;
         match file {
             None => {
-                lock(&inner.pending).reconcile.insert(root.to_path_buf());
-                self.schedule(root.to_path_buf(), None);
+                self.schedule(root.to_path_buf(), None, true);
             }
             Some(file) => {
                 if inner.allowed(file) {
@@ -390,19 +419,29 @@ impl LocalSearchIndex {
                             None => (root.to_path_buf(), None),
                         }
                     };
-                    self.schedule(directory, named);
+                    self.schedule(directory, named, false);
                 }
             }
         }
     }
 
-    fn schedule(&self, directory: PathBuf, named: Option<PathBuf>) {
+    /// Queue `directory` for the next update; with `reconcile`, for a rescan
+    /// in depth.
+    fn schedule(&self, directory: PathBuf, named: Option<PathBuf>, reconcile: bool) {
         let inner = &self.inner;
         if lock(&inner.state).closed || !inner.allowed(&directory) {
             return;
         }
         let generation = {
             let mut pending = lock(&inner.pending);
+            // Flagged and queued under this one lock: an update that takes
+            // the queue in between would drop a flag whose directory is not
+            // queued yet, leaving an ordinary one-level relist.
+            if reconcile {
+                pending.reconcile.insert(directory.clone());
+                #[cfg(test)]
+                run_hook(&inner.after_rescan_flag, &directory);
+            }
             if let Some(named) = named {
                 pending
                     .named
@@ -623,14 +662,20 @@ impl LocalSearchIndex {
         }
         let inner = self.inner.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            {
-                let mut state = lock(&inner.state);
-                state.entries.clear();
-                state.truncated = false;
+            // Built aside and swapped in whole: a search during the rebuild
+            // reads the previous index, never a half-built one.
+            let fresh = Mutex::new(State::default());
+            for root in &inner.options.roots {
+                inner.walk_into(&fresh, root, true);
             }
-            for root in inner.options.roots.clone() {
-                inner.walk(&root, true);
+            let fresh = fresh.into_inner().unwrap_or_else(|e| e.into_inner());
+            let mut state = lock(&inner.state);
+            if state.closed {
+                return;
             }
+            state.entries = fresh.entries;
+            state.seq = fresh.seq;
+            state.truncated = fresh.truncated;
         })
         .await;
     }
@@ -896,5 +941,89 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
         eventually(&index, "beta", 0, 20).await;
         index.close();
+    }
+
+    async fn names(index: &LocalSearchIndex, query: &str) -> Vec<String> {
+        let mut names: Vec<String> = index
+            .search(query, 12)
+            .await
+            .into_iter()
+            .map(|hit| hit.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn searches_during_a_refresh_see_the_previous_index_until_the_new_one_is_complete() {
+        let (root, index) = fixture(|_| {});
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(root.path().join("report.md"), "").unwrap();
+        std::fs::write(nested.join("report-old.md"), "").unwrap();
+        index.ready().await;
+        std::fs::remove_file(nested.join("report-old.md")).unwrap();
+        std::fs::write(nested.join("report-new.md"), "").unwrap();
+
+        // Hold the rebuild before it lists its first directory.
+        let (entered, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        *lock(&index.inner.before_listing) = Some(Arc::new(move |_| {
+            let _ = entered.send(());
+            let _ = lock(&held).recv();
+        }));
+        let refreshing = tokio::spawn({
+            let index = index.clone();
+            async move { index.refresh().await }
+        });
+        waiting.recv().await.unwrap();
+        assert_eq!(
+            names(&index, "report").await,
+            ["report-old.md", "report.md"]
+        );
+        assert_eq!(index.status()["indexed"], 3);
+
+        drop(release);
+        refreshing.await.unwrap();
+        assert_eq!(
+            names(&index, "report").await,
+            ["report-new.md", "report.md"]
+        );
+        assert_eq!(index.status()["indexed"], 3);
+        assert_eq!(index.status()["truncated"], false);
+    }
+
+    #[tokio::test]
+    async fn a_rescan_notification_is_not_lost_to_an_update_running_beside_it() {
+        let (root, index) = fixture(|_| {});
+        let deep = root.path().join("one").join("two");
+        std::fs::create_dir_all(&deep).unwrap();
+        index.ready().await;
+        std::fs::write(deep.join("late.md"), "").unwrap();
+
+        // An update that was already due takes the queue as soon as it can
+        // after the notification has flagged the root.
+        let updating = Arc::new(Mutex::new(None));
+        let started = updating.clone();
+        let inner = index.inner.clone();
+        *lock(&index.inner.after_rescan_flag) = Some(Arc::new(move |_| {
+            let inner = inner.clone();
+            let (done, finished) = std::sync::mpsc::channel();
+            *lock(&started) = Some(std::thread::spawn(move || {
+                inner.update();
+                let _ = done.send(());
+            }));
+            let _ = finished.recv_timeout(Duration::from_millis(300));
+        }));
+        let root_path = index.inner.options.roots[0].clone();
+        index.notify(&root_path, None);
+        *lock(&index.inner.after_rescan_flag) = None;
+        let updating = lock(&updating).take().unwrap();
+        updating.join().unwrap();
+
+        // Whatever the notification left queued runs now.
+        index.inner.update();
+        assert_eq!(names(&index, "late").await, ["late.md"]);
     }
 }
