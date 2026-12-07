@@ -19,12 +19,12 @@ serde_json.workspace = true
 keyring.workspace = true
 habibi-platform.workspace = true
 # Already in the lockfile through reqwest/tauri; checked with deptrust.
-hyper = { version = "=1.12.0", features = ["server", "http1"] }
+hyper = { version = "=1.13.0", features = ["server", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
 http-body-util = "=0.1.5"
 keyring-core = "=1.1.0"
 # The shell's pins, for the shared static allowlist (inline script hashes).
-sha2 = "=0.11.1"
+sha2 = "=0.11.3"
 base64 = "=0.23.1"
 
 [dev-dependencies]
