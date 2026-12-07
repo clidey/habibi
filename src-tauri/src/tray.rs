@@ -19,7 +19,6 @@ pub fn build(shell: &Arc<Shell>) -> tauri::Result<()> {
     let label = shell.shortcut_label();
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .icon(Image::from_bytes(LOGO)?)
-        .icon_as_template(false)
         .tooltip(format!("Habibi — {label}"))
         .show_menu_on_left_click(false);
     if !cfg!(target_os = "macos") {
