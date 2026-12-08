@@ -1150,6 +1150,51 @@ async fn a_failed_reconnect_keeps_the_listed_accounts_secrets() {
 }
 
 #[tokio::test]
+async fn removing_an_account_waits_for_a_reconnect_that_is_being_saved() {
+    let h = harness(None);
+    let id = h.add_google();
+
+    // The reconnect has stored its new token and is about to save the
+    // account. The user removes the account at that moment.
+    let inner = h.service.inner.clone();
+    let early = Arc::new(Mutex::new(None));
+    let seen = early.clone();
+    let removing = Arc::new(Mutex::new(None));
+    let handle = removing.clone();
+    let account = id.clone();
+    *h.service.inner.after_secret_saved.lock().unwrap() = Some(Arc::new(move || {
+        let inner = inner.clone();
+        let account = account.clone();
+        let (done, finished) = std::sync::mpsc::channel();
+        *handle.lock().unwrap() = Some(std::thread::spawn(move || {
+            let _ = crate::connect::remove(&inner, &json!({ "id": account }));
+            let _ = done.send(());
+        }));
+        *seen.lock().unwrap() = Some(
+            finished
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_ok(),
+        );
+    }));
+    let status = sign_in(&h).await;
+    assert_eq!(status["status"], "connected", "{status}");
+    let removing = removing.lock().unwrap().take().unwrap();
+    removing.join().unwrap();
+
+    assert_eq!(
+        *early.lock().unwrap(),
+        Some(false),
+        "the removal ran in the middle of the save"
+    );
+    // The removal came after the whole save: the account and its token are gone.
+    assert_eq!(h.get("/api/calendar/accounts").await["accounts"], json!([]));
+    assert!(
+        h.secrets.get(&format!("google:{id}:refresh")).is_none(),
+        "a token is left with no account"
+    );
+}
+
+#[tokio::test]
 async fn an_account_that_cannot_be_removed_keeps_its_secrets() {
     let h = harness(None);
     let id = h.add_caldav();

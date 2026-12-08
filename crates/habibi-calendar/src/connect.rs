@@ -196,6 +196,8 @@ async fn finish_google(
     inner.tokens.forget(&probe_id);
     let email = email.map_err(|_| "Habibi could not read your Google calendars. Check that the Calendar API is enabled for this OAuth client.")?;
 
+    // From the lookup to the saved account, with no removal in between.
+    let _saving = inner.saving.lock().unwrap_or_else(|error| error.into_inner());
     let existing = inner.accounts.list().into_iter().find(|account| {
         account.kind == KIND_GOOGLE && account.username.eq_ignore_ascii_case(&email)
     });
@@ -239,6 +241,17 @@ fn save_google(
     let secrets = &inner.options.secrets;
     if !secrets.set(&account.secret_name("refresh"), refresh) {
         return Err("Could not save the sign-in in the system credential store.");
+    }
+    #[cfg(test)]
+    {
+        let hook = inner
+            .after_secret_saved
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
     match client_secret {
         Some(secret) => {
@@ -354,6 +367,7 @@ pub async fn connect_caldav(inner: &Inner, body: &Value) -> ApiResponse {
         .chars()
         .take(60)
         .collect::<String>();
+    let _saving = inner.saving.lock().unwrap_or_else(|error| error.into_inner());
     let existing = inner.accounts.list().into_iter().find(|account| {
         account.kind == KIND_CALDAV
             && account.username == username
@@ -400,6 +414,7 @@ pub async fn connect_caldav(inner: &Inner, body: &Value) -> ApiResponse {
 
 pub fn remove(inner: &Inner, body: &Value) -> ApiResponse {
     let id = text(body.get("id"));
+    let _saving = inner.saving.lock().unwrap_or_else(|error| error.into_inner());
     let Some(account) = inner.accounts.get(&id) else {
         return ApiResponse::error("That account is not connected.");
     };

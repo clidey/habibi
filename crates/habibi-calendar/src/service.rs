@@ -84,6 +84,14 @@ pub struct Inner {
     pub options: Options,
     pub tokens: Arc<TokenCache>,
     pub flows: Mutex<HashMap<String, Flow>>,
+    /// Held while an account and its credentials are saved or removed. Each
+    /// is several steps (look up, credential store, account file); two of
+    /// them interleaved leave an account without credentials, or credentials
+    /// without an account.
+    pub saving: Mutex<()>,
+    /// Called once a sign-in has stored its refresh token.
+    #[cfg(test)]
+    pub after_secret_saved: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// A source failed during a merged read.
@@ -117,6 +125,9 @@ impl Inner {
             options,
             tokens: Arc::new(TokenCache::default()),
             flows: Mutex::new(HashMap::new()),
+            saving: Mutex::new(()),
+            #[cfg(test)]
+            after_secret_saved: Mutex::new(None),
         }
     }
 
