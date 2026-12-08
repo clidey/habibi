@@ -286,6 +286,49 @@ impl Inner {
         }
     }
 
+    /// Replace everything indexed below `directory` with a fresh listing in
+    /// depth. The listing is built aside and swapped in at the end, so a
+    /// search during it reads the previous entries, never a half-built set.
+    fn rewalk(&self, directory: &Path) {
+        let fresh = Mutex::new(State::default());
+        self.walk_into(&fresh, directory, true);
+        let fresh = fresh.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut listed: Vec<(PathBuf, Entry)> = fresh.entries.into_iter().collect();
+        listed.sort_by_key(|(_, entry)| entry.seq);
+
+        let mut state = lock(&self.state);
+        if state.closed {
+            return;
+        }
+        // An entry that is still there keeps its place in the ranking order.
+        let mut kept: HashMap<PathBuf, u64> = HashMap::new();
+        state.entries.retain(|file, entry| {
+            if is_inside(file, directory) {
+                kept.insert(file.clone(), entry.seq);
+                false
+            } else {
+                true
+            }
+        });
+        if fresh.truncated {
+            state.truncated = true;
+        }
+        for (file, mut entry) in listed {
+            if state.entries.len() >= self.options.max_entries {
+                state.truncated = true;
+                break;
+            }
+            entry.seq = match kept.get(&file) {
+                Some(seq) => *seq,
+                None => {
+                    state.seq += 1;
+                    state.seq
+                }
+            };
+            state.entries.insert(file, entry);
+        }
+    }
+
     fn update(&self) {
         let (changed, reconcile, mut named) = {
             let mut pending = lock(&self.pending);
@@ -297,10 +340,7 @@ impl Inner {
         };
         for directory in changed {
             if reconcile.contains(&directory) {
-                lock(&self.state)
-                    .entries
-                    .retain(|file, _| !is_inside(file, &directory));
-                self.walk(&directory, true);
+                self.rewalk(&directory);
                 continue;
             }
             let previous: HashSet<PathBuf> = {
@@ -336,20 +376,13 @@ impl Inner {
             // directory renamed into place: drop and rewalk it in depth.
             let mut rewalked = HashSet::new();
             for child in named.remove(&directory).unwrap_or_default() {
-                let is_directory = {
-                    let mut state = lock(&self.state);
-                    let is_directory = child.parent() == Some(directory.as_path())
-                        && state
-                            .entries
-                            .get(&child)
-                            .is_some_and(|entry| entry.is_directory);
-                    if is_directory {
-                        state.entries.retain(|file, _| !is_inside(file, &child));
-                    }
-                    is_directory
-                };
+                let is_directory = child.parent() == Some(directory.as_path())
+                    && lock(&self.state)
+                        .entries
+                        .get(&child)
+                        .is_some_and(|entry| entry.is_directory);
                 if is_directory {
-                    self.walk(&child, true);
+                    self.rewalk(&child);
                     rewalked.insert(child);
                 }
             }
@@ -542,6 +575,12 @@ impl LocalSearchIndex {
             .initialized
             .get_or_init(|| async move {
                 *lock(&index.inner.runtime) = tokio::runtime::Handle::try_current().ok();
+                // The watchers start before the walk, so an update can become
+                // due while it runs. Walks only insert: an update that removed
+                // an entry the walk had already read would see it put back.
+                // Updates therefore wait for the first walk, as they do for a
+                // refresh; their notifications stay queued meanwhile.
+                let _work = index.inner.work.lock().await;
                 lock(&index.inner.state).indexing = true;
                 for root in index.inner.options.roots.clone() {
                     if lock(&index.inner.state).closed {
@@ -992,6 +1031,65 @@ mod tests {
         );
         assert_eq!(index.status()["indexed"], 3);
         assert_eq!(index.status()["truncated"], false);
+    }
+
+    #[tokio::test]
+    async fn searches_during_a_rescan_see_the_previous_entries_until_it_is_complete() {
+        let (root, index) = fixture(|_| {});
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(root.path().join("report.md"), "").unwrap();
+        std::fs::write(nested.join("report-old.md"), "").unwrap();
+        index.ready().await;
+        std::fs::remove_file(nested.join("report-old.md")).unwrap();
+        std::fs::write(nested.join("report-new.md"), "").unwrap();
+        let root_path = index.inner.options.roots[0].clone();
+        index.notify(&root_path, None);
+
+        // Hold the rescan before it lists its first directory.
+        let (entered, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        *lock(&index.inner.before_listing) = Some(Arc::new(move |_| {
+            let _ = entered.send(());
+            let _ = lock(&held).recv();
+        }));
+        let inner = index.inner.clone();
+        let updating = tokio::task::spawn_blocking(move || inner.update());
+        waiting.recv().await.unwrap();
+        assert_eq!(
+            names(&index, "report").await,
+            ["report-old.md", "report.md"]
+        );
+        assert_eq!(index.status()["indexed"], 3);
+
+        drop(release);
+        updating.await.unwrap();
+        assert_eq!(
+            names(&index, "report").await,
+            ["report-new.md", "report.md"]
+        );
+        assert_eq!(index.status()["indexed"], 3);
+    }
+
+    #[tokio::test]
+    async fn updates_wait_for_the_first_walk() {
+        let (root, index) = fixture(|_| {});
+        std::fs::write(root.path().join("report.md"), "").unwrap();
+
+        // While the first walk lists a directory, an update must not be able
+        // to run beside it: it could remove an entry the walk then puts back.
+        let free = Arc::new(Mutex::new(Vec::new()));
+        let seen = free.clone();
+        let inner = index.inner.clone();
+        *lock(&index.inner.before_listing) = Some(Arc::new(move |_| {
+            lock(&seen).push(inner.work.try_lock().is_ok());
+        }));
+        index.ready().await;
+        *lock(&index.inner.before_listing) = None;
+        assert_eq!(*lock(&free), [false]);
+        // And it is released afterwards.
+        assert!(index.inner.work.try_lock().is_ok());
     }
 
     #[tokio::test]
