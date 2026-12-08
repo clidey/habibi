@@ -1018,6 +1018,51 @@ async fn a_sign_in_on_another_redirect_does_not_close_a_pending_one() {
 }
 
 #[tokio::test]
+async fn a_sign_in_that_starts_as_the_listener_stops_still_has_a_listener() {
+    let (token_url, _request) = token_server(r#"{"access_token":"a","refresh_token":"gmail-refresh"}"#).await;
+    let h = harness_with(inbox_fixture(), Some(token_url)).await;
+    let (gmail, _zoho) = two_redirects(&h).await;
+
+    let first = h.post("/api/mail/authorize", json!({ "provider": "gmail" })).await;
+    let state = query_value(first["url"].as_str().unwrap(), "state");
+
+    // The listener has found nothing pending and is about to stop. A second
+    // sign-in on the same address starts at exactly that point.
+    let oauth = Arc::clone(&h.service.oauth);
+    let started = Arc::new(Mutex::new(None));
+    let result = Arc::clone(&started);
+    let again = Arc::clone(&oauth);
+    *oauth.before_stop.lock().unwrap() = Some(Arc::new(move || {
+        let mut result = result.lock().unwrap();
+        if result.is_none() {
+            *result = Some(matches!(again.authorize("gmail"), oauth::Authorized::Url(_)));
+        }
+    }));
+    let done = http_get(
+        gmail,
+        &format!("127.0.0.1:{gmail}"),
+        &format!("/api/mail/oauth/callback?code=c&state={state}"),
+    )
+    .await;
+    assert!(done.starts_with("HTTP/1.1 200"), "{done}");
+    for _ in 0..100 {
+        if started.lock().unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(*started.lock().unwrap(), Some(true), "the second sign-in started");
+    *oauth.before_stop.lock().unwrap() = None;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // Its consent page is open, so its redirect must be answered.
+    assert!(
+        http_get(gmail, &format!("127.0.0.1:{gmail}"), "/favicon.ico").await.starts_with("HTTP/1.1 404"),
+        "the listener still answers for the second sign-in"
+    );
+}
+
+#[tokio::test]
 async fn a_sign_in_on_another_redirect_does_not_cut_off_a_callback_in_progress() {
     let token = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let token_url = format!("http://{}/token", token.local_addr().unwrap());

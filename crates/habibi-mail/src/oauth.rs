@@ -96,6 +96,9 @@ pub struct OAuth {
     active: Mutex<Option<Active>>,
     /// Tests point the token exchange at a local mock server.
     token_url: Option<String>,
+    /// Called when the listener has found nothing pending, before it stops.
+    #[cfg(test)]
+    pub(crate) before_stop: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 pub enum Authorized {
@@ -117,6 +120,8 @@ impl OAuth {
             pending: Mutex::new(HashMap::new()),
             active: Mutex::new(None),
             token_url,
+            #[cfg(test)]
+            before_stop: Mutex::new(None),
         })
     }
 
@@ -243,7 +248,30 @@ impl OAuth {
     async fn serve(self: Arc<Self>, listener: TcpListener, authority: String, path: String, answering: Arc<AtomicUsize>) {
         // Recheck regularly so a request completed through the IPC route, or
         // one that expired, also closes the listener.
-        while self.has_pending() {
+        loop {
+            if !self.has_pending() {
+                #[cfg(test)]
+                {
+                    let hook = self.before_stop.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+                // Stopping is one step under the `active` lock: check again,
+                // forget this listener and close its socket. A sign-in that
+                // registered since the check above is seen here, and one that
+                // comes later finds no listener and binds its own. Decided
+                // outside the lock, a new sign-in could take this listener for
+                // a running one just as it stops.
+                let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                if !self.has_pending() {
+                    if active.as_ref().is_some_and(|current| Arc::ptr_eq(&current.answering, &answering)) {
+                        *active = None;
+                    }
+                    drop(listener);
+                    return;
+                }
+            }
             let accepted = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await;
             let Ok(Ok((stream, _))) = accepted else { continue };
             let _answering = Answering::start(&answering);
