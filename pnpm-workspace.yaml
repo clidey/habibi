@@ -12,7 +12,7 @@ minimumReleaseAge: 10080
 
 # User-requested first-party releases; all other releases keep the age gate.
 minimumReleaseAgeExclude:
-  - '@clidey/dory@1.17.0'
+  - '@clidey/dory@1.20.0'
 
 # Refuses a resolution that would silently downgrade a package versus what the
 # lockfile already trusted.
