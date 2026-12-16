@@ -41,7 +41,7 @@ const ALLOWED_PROPERTIES: &[&str] = &[
 ];
 
 const DEFAULT_HOST: &str = "https://z.clidey.com";
-const DEFAULT_KEY: &str = "phc_utRRB2N5CpkmSMTaNmkHCyVi3UzaGpBoHnGmCB4heeLe";
+const DEFAULT_KEY: &str = "phc_kLFSxcWt9RxadgZCLDdgq6qoQV6QZabaV8VbkHiPFqZ9";
 
 /// Sends one capture request. Errors are swallowed by the caller.
 #[async_trait]
