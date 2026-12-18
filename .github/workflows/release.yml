@@ -200,7 +200,6 @@ jobs:
             api.github.com:443
             apple-relay.cloudflare.com:443
             apple-relay.fastly-edge.com:443
-            app.posthog.com:443
             apps-mzstatic-cdn.itunes-apple.com.akadns.net:443
             apps.mzstatic.com:443
             appstoreconnect.apple.com:443
@@ -279,8 +278,6 @@ jobs:
             timestamp.apple.com:80
             updates.cdn-apple.com:443
             uploads.github.com:443
-            us.i.posthog.com:443
-            us.posthog.com:443
             valid.apple.com:443
             weather-edge.apple.com:443
             www.apple.com:443
@@ -386,7 +383,6 @@ jobs:
             api.apple-cloudkit.com:443
             api.apple-cloudkit.fe2.apple-dns.net:443
             api.github.com:443
-            app.posthog.com:443
             apple-relay.cloudflare.com:443
             apple-relay.fastly-edge.com:443
             apps-mzstatic-cdn.itunes-apple.com.akadns.net:443
@@ -476,8 +472,6 @@ jobs:
             timestamp.apple.com:80
             updates.cdn-apple.com:443
             uploads.github.com:443
-            us.i.posthog.com:443
-            us.posthog.com:443
             valid.apple.com:443
             weather-edge.apple.com:443
             www.apple.com:443
