@@ -37,7 +37,7 @@ keyring = "4.2.0"
 # flags brand-new releases, so stay on the vetted 0.40.1 until they age.
 sysinfo = "=0.40.5"
 image = "0.25.10"
-lopdf = "0.47.0"
+lopdf = "0.48.0"
 dirs = "7"
 tempfile = "3"
 

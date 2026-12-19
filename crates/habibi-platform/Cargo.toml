@@ -36,8 +36,8 @@ windows = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_System_
 # Linux theme icons are often SVG only; rasterize them to PNG in pure Rust.
 # No default features: no text/fonts or embedded raster decoders.
 [target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
-resvg = { version = "=0.50.0", default-features = false }
+resvg = { version = "=0.51.0", default-features = false }
 
 [dev-dependencies]
 # The SVG rasterizer is tested on every OS.
-resvg = { version = "=0.50.0", default-features = false }
+resvg = { version = "=0.51.0", default-features = false }

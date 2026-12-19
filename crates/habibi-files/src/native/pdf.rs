@@ -136,7 +136,7 @@ fn raster_page(
     Ok(out.add_object(dictionary! {
         "Type" => "Page",
         "Parent" => pages_id,
-        "MediaBox" => vec![0.into(), 0.into(), Object::Real(width), Object::Real(height)],
+        "MediaBox" => vec![0.into(), 0.into(), Object::Real(f64::from(width)), Object::Real(f64::from(height))],
         "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => image_id } },
         "Contents" => content_id,
         "Rotate" => normalize_rotation(rotation),
