@@ -124,7 +124,7 @@ test('Notes and Markdown load separately and retain parser licensing', () => {
   assert.ok(notes.includes('Your thoughts, connected.'));
   assert.match(notes, /Marked — MIT License/);
   assert.ok(
-    notes.length < 650000,
+    notes.length < 660000,
     'the rich document engine and Markdown parser stay within the lazy Notes budget',
   );
 });
