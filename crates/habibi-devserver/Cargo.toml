@@ -20,7 +20,7 @@ keyring.workspace = true
 habibi-platform.workspace = true
 # Already in the lockfile through reqwest/tauri; checked with deptrust.
 hyper = { version = "=1.13.1", features = ["server", "http1"] }
-hyper-util = { version = "=0.1.21", features = ["tokio"] }
+hyper-util = { version = "=0.1.22", features = ["tokio"] }
 http-body-util = "=0.1.5"
 keyring-core = "=1.1.0"
 # The shell's pins, for the shared static allowlist (inline script hashes).
