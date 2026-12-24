@@ -62,6 +62,9 @@ jobs:
             archive.ubuntu.com:80
             azure.archive.ubuntu.com:80
             security.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:443
+            security.ubuntu.com:443
             packages.microsoft.com:443
             results-receiver.actions.githubusercontent.com:443
             *.actions.githubusercontent.com:443
@@ -177,6 +180,9 @@ jobs:
             archive.ubuntu.com:80
             azure.archive.ubuntu.com:80
             security.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:443
+            security.ubuntu.com:443
             packages.microsoft.com:443
             results-receiver.actions.githubusercontent.com:443
             *.actions.githubusercontent.com:443
