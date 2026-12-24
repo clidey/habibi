@@ -35,4 +35,4 @@ windows-collections = "=0.101.0"
 # logind's PrepareForSleep signal (pure Rust D-Bus). The Secret Service store
 # and single-instance still bring zbus 5 through their own crates.
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = "=6.6.0"
+zbus = "=6.7.0"
